@@ -48,6 +48,9 @@ struct arp_cache {
     ip_addr_t pa;
     uint8_t ha[ETHER_ADDR_LEN];
     struct timeval timestamp;
+    struct net_iface *iface;
+    uint8_t *pending;
+    size_t pending_len;
 };
 
 static mutex_t mutex = MUTEX_INITIALIZER;
@@ -145,6 +148,38 @@ arp_cache_update(ip_addr_t pa, const uint8_t *ha)
     return cache;
 }
 
+static void
+arp_cache_clear_pending(struct arp_cache *cache)
+{
+    if (cache->pending) {
+        memory_free(cache->pending);
+        cache->pending = NULL;
+    }
+    cache->pending_len = 0;
+    cache->iface = NULL;
+}
+
+static int
+arp_cache_save_pending(struct arp_cache *cache, struct net_iface *iface, const uint8_t *data, size_t len)
+{
+    uint8_t *buf;
+
+    if (!data || !len) {
+        return 0;
+    }
+    buf = memory_alloc(len);
+    if (!buf) {
+        errorf("memory_alloc() failure");
+        return -1;
+    }
+    memcpy(buf, data, len);
+    arp_cache_clear_pending(cache);
+    cache->iface = iface;
+    cache->pending = buf;
+    cache->pending_len = len;
+    return 0;
+}
+
 static struct arp_cache *
 arp_cache_insert(ip_addr_t pa, const uint8_t *ha)
 {
@@ -157,6 +192,7 @@ arp_cache_insert(ip_addr_t pa, const uint8_t *ha)
         errorf("arp_cache_alloc() failure");
         return NULL;
     }
+    arp_cache_clear_pending(cache);
     cache->state = ARP_CACHE_STATE_RESOLVED;
     cache->pa = pa;
     memcpy(cache->ha, ha, ETHER_ADDR_LEN);
@@ -172,6 +208,7 @@ arp_cache_delete(struct arp_cache *cache)
     char addr2[ETHER_ADDR_STR_LEN];
 
     debugf("DELETE: pa=%s, ha=%s", ip_addr_ntop(cache->pa, addr1, sizeof(addr1)), ether_addr_ntop(cache->ha, addr2, sizeof(addr2)));
+    arp_cache_clear_pending(cache);
     cache->state = ARP_CACHE_STATE_FREE;
     cache->pa = 0;
     memset(cache->ha, 0, ETHER_ADDR_LEN);
@@ -221,8 +258,11 @@ arp_input(const uint8_t *data, size_t len, struct net_device *dev)
 {
     struct arp_ether *msg;
     ip_addr_t spa, tpa;
-    int merge = 0;
-    struct net_iface *iface;
+    int merge = 0, reply = 0;
+    struct net_iface *iface, *pending_iface = NULL;
+    struct arp_cache *cache;
+    uint8_t *pending = NULL;
+    size_t pending_len = 0;
 
     if (len < sizeof(*msg)) {
         errorf("too short");
@@ -241,27 +281,41 @@ arp_input(const uint8_t *data, size_t len, struct net_device *dev)
     arp_dump(data, len);
     memcpy(&spa, msg->spa, sizeof(spa));
     memcpy(&tpa, msg->tpa, sizeof(tpa));
+    iface = net_device_get_iface(dev, NET_IFACE_FAMILY_IP);
     mutex_lock(&mutex);
-    if (arp_cache_update(spa, msg->sha)) {
+    cache = arp_cache_update(spa, msg->sha);
+    if (cache) {
         /* updated */
         merge = 1;
+        pending_iface = cache->iface;
+        pending = cache->pending;
+        pending_len = cache->pending_len;
+        cache->iface = NULL;
+        cache->pending = NULL;
+        cache->pending_len = 0;
     }
-    mutex_unlock(&mutex);
-    iface = net_device_get_iface(dev, NET_IFACE_FAMILY_IP);
     if (iface && ((struct ip_iface *)iface)->unicast == tpa) {
         if (!merge) {
-            mutex_lock(&mutex);
             arp_cache_insert(spa, msg->sha);
-            mutex_unlock(&mutex);
         }
         if (ntoh16(msg->hdr.op) == ARP_OP_REQUEST) {
-            arp_reply(iface, msg->sha, spa, msg->sha);
+            reply = 1;
         }
+    }
+    mutex_unlock(&mutex);
+    if (reply) {
+        arp_reply(iface, msg->sha, spa, msg->sha);
+    }
+    if (pending) {
+        if (pending_iface) {
+            net_device_output(pending_iface->dev, NET_PROTOCOL_TYPE_IP, pending, pending_len, msg->sha);
+        }
+        memory_free(pending);
     }
 }
 
 int
-arp_resolve(struct net_iface *iface, ip_addr_t pa, uint8_t *ha)
+arp_resolve(struct net_iface *iface, ip_addr_t pa, uint8_t *ha, const uint8_t *data, size_t len)
 {
     struct arp_cache *cache;
     char addr1[IP_ADDR_STR_LEN];
@@ -284,15 +338,26 @@ arp_resolve(struct net_iface *iface, ip_addr_t pa, uint8_t *ha)
             errorf("arp_cache_alloc() failure");
             return ARP_RESOLVE_ERROR;
         }
+        arp_cache_clear_pending(cache);
         cache->state = ARP_CACHE_STATE_INCOMPLETE;
         cache->pa = pa;
+        memset(cache->ha, 0, ETHER_ADDR_LEN);
         gettimeofday(&cache->timestamp, NULL);
+        if (arp_cache_save_pending(cache, iface, data, len) == -1) {
+            arp_cache_delete(cache);
+            mutex_unlock(&mutex);
+            return ARP_RESOLVE_ERROR;
+        }
         arp_request(iface, pa);
         mutex_unlock(&mutex);
         debugf("cache not found, pa=%s", ip_addr_ntop(pa, addr1, sizeof(addr1)));
         return ARP_RESOLVE_INCOMPLETE;
     }
     if (cache->state == ARP_CACHE_STATE_INCOMPLETE) {
+        if (arp_cache_save_pending(cache, iface, data, len) == -1) {
+            mutex_unlock(&mutex);
+            return ARP_RESOLVE_ERROR;
+        }
         arp_request(iface, pa); /* just in case packet loss */
         mutex_unlock(&mutex);
         return ARP_RESOLVE_INCOMPLETE;
