@@ -532,7 +532,7 @@ tcp_segment_arrives(struct tcp_segment_info *seg, uint8_t flags, uint8_t *data, 
                     acceptable = 1;
                 }
             } else {
-                if (pcb->rcv.nxt <= seg->seq && seg->seq < pcb->rcv.nxt + pcb->rcv.wnd) {
+                if ((uint32_t)(seg->seq - pcb->rcv.nxt) < pcb->rcv.wnd) {
                     acceptable = 1;
                 }
             }
@@ -540,8 +540,8 @@ tcp_segment_arrives(struct tcp_segment_info *seg, uint8_t flags, uint8_t *data, 
             if (!pcb->rcv.wnd) {
                 /* not acceptable */
             } else {
-                if ((pcb->rcv.nxt <= seg->seq && seg->seq < pcb->rcv.nxt + pcb->rcv.wnd) ||
-                    (pcb->rcv.nxt <= seg->seq + seg->len - 1 && seg->seq + seg->len - 1 < pcb->rcv.nxt + pcb->rcv.wnd)) {
+                if ((uint32_t)(seg->seq - pcb->rcv.nxt) < pcb->rcv.wnd ||
+                    (uint32_t)((seg->seq + seg->len - 1) - pcb->rcv.nxt) < pcb->rcv.wnd) {
                     acceptable = 1;
                 }
             }
@@ -696,6 +696,35 @@ tcp_segment_arrives(struct tcp_segment_info *seg, uint8_t flags, uint8_t *data, 
     /*
      * ignore: sixth, check the URG bit
      */
+    if (len || TCP_FLG_ISSET(flags, TCP_FLG_FIN)) {
+        if ((int32_t)(seg->seq - pcb->rcv.nxt) > 0) {
+            /* do not accept out-of-order segments */
+            tcp_output(pcb, TCP_FLG_ACK, NULL, 0);
+            return;
+        }
+        if (seg->seq != pcb->rcv.nxt) {
+            uint32_t offset = pcb->rcv.nxt - seg->seq;
+            if (offset >= len) {
+                len = 0;
+                if (!TCP_FLG_ISSET(flags, TCP_FLG_FIN) || offset >= seg->len) {
+                    tcp_output(pcb, TCP_FLG_ACK, NULL, 0);
+                    return;
+                }
+            } else {
+                data += offset;
+                len -= offset;
+            }
+        }
+        if (len >= pcb->rcv.wnd) {
+            len = pcb->rcv.wnd;
+            flags &= ~TCP_FLG_FIN;
+            if (!len) {
+                tcp_output(pcb, TCP_FLG_ACK, NULL, 0);
+                return;
+            }
+        }
+    }
+
     /*
      * seventh, process the segment text
      */
@@ -705,9 +734,11 @@ tcp_segment_arrives(struct tcp_segment_info *seg, uint8_t flags, uint8_t *data, 
     case TCP_PCB_STATE_FIN_WAIT2:
         if (len) {
             memcpy(pcb->buf + (sizeof(pcb->buf) - pcb->rcv.wnd), data, len);
-            pcb->rcv.nxt = seg->seq + seg->len;
+            pcb->rcv.nxt += len;
             pcb->rcv.wnd -= len;
-            tcp_output(pcb, TCP_FLG_ACK, NULL, 0);
+            if (!TCP_FLG_ISSET(flags, TCP_FLG_FIN)) {
+                tcp_output(pcb, TCP_FLG_ACK, NULL, 0);
+            }
             sched_wakeup(&pcb->ctx);
         }
         break;
@@ -716,6 +747,7 @@ tcp_segment_arrives(struct tcp_segment_info *seg, uint8_t flags, uint8_t *data, 
     case TCP_PCB_STATE_LAST_ACK:
     case TCP_PCB_STATE_TIME_WAIT:
         /* ignore segment text */
+        len = 0;
         break;
     }
 
@@ -729,8 +761,17 @@ tcp_segment_arrives(struct tcp_segment_info *seg, uint8_t flags, uint8_t *data, 
         case TCP_PCB_STATE_SYN_SENT:
             /* drop segment */
             return;
+        case TCP_PCB_STATE_SYN_RECEIVED:
+            if (len) {
+                return;
+            }
+            /* fall through */
+        case TCP_PCB_STATE_ESTABLISHED:
+        case TCP_PCB_STATE_FIN_WAIT1:
+        case TCP_PCB_STATE_FIN_WAIT2:
+            pcb->rcv.nxt++;
+            break;
         }
-        pcb->rcv.nxt = seg->seq + 1;
         tcp_output(pcb, TCP_FLG_ACK, NULL, 0);
         switch (pcb->state) {
         case TCP_PCB_STATE_SYN_RECEIVED:
