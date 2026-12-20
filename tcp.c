@@ -40,7 +40,7 @@
 #define TCP_PCB_STATE_CLOSE_WAIT  10
 #define TCP_PCB_STATE_LAST_ACK    11
 
-#define TCP_DEFAULT_RTO 200000 /* micro seconds */
+#define TCP_DEFAULT_RTO 1000000 /* micro seconds */
 #define TCP_RETRANSMIT_DEADLINE 12 /* seconds */
 #define TCP_TIMEWAIT_SEC 30 /* substitute for 2MSL */
 
