@@ -2,6 +2,9 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <fcntl.h>
+#include <time.h>
+#include <unistd.h>
 #include <errno.h>
 #include <sys/time.h>
 
@@ -113,6 +116,130 @@ struct tcp_queue_entry {
     uint8_t flg;
     size_t len;
 };
+
+static uint8_t iss_secret[16];
+
+#define SIPROTL(x, b) (uint64_t)(((x) << (b)) | ((x) >> (64 - (b))))
+
+#define U8TO64_LE(p)                                       \
+    (((uint64_t)((p)[0])) | ((uint64_t)((p)[1]) << 8) |    \
+     ((uint64_t)((p)[2]) << 16) | ((uint64_t)((p)[3]) << 24) | \
+     ((uint64_t)((p)[4]) << 32) | ((uint64_t)((p)[5]) << 40) | \
+     ((uint64_t)((p)[6]) << 48) | ((uint64_t)((p)[7]) << 56))
+
+#define SIPROUND              \
+    do {                      \
+        v0 += v1;             \
+        v1 = SIPROTL(v1, 13); \
+        v1 ^= v0;             \
+        v0 = SIPROTL(v0, 32); \
+        v2 += v3;             \
+        v3 = SIPROTL(v3, 16); \
+        v3 ^= v2;             \
+        v0 += v3;             \
+        v3 = SIPROTL(v3, 21); \
+        v3 ^= v0;             \
+        v2 += v1;             \
+        v1 = SIPROTL(v1, 17); \
+        v1 ^= v2;             \
+        v2 = SIPROTL(v2, 32); \
+    } while (0)
+
+static uint64_t
+tcp_siphash24(const uint8_t *in, size_t inlen, const uint8_t key[16])
+{
+    uint64_t k0 = U8TO64_LE(key);
+    uint64_t k1 = U8TO64_LE(key + 8);
+    uint64_t v0 = 0x736f6d6570736575ULL ^ k0;
+    uint64_t v1 = 0x646f72616e646f6dULL ^ k1;
+    uint64_t v2 = 0x6c7967656e657261ULL ^ k0;
+    uint64_t v3 = 0x7465646279746573ULL ^ k1;
+    uint64_t m;
+    uint64_t b = ((uint64_t)inlen) << 56;
+    const uint8_t *end = in + inlen - (inlen % sizeof(uint64_t));
+    const int left = (int)(inlen & 7);
+
+    for (; in != end; in += 8) {
+        m = U8TO64_LE(in);
+        v3 ^= m;
+        SIPROUND;
+        SIPROUND;
+        v0 ^= m;
+    }
+    switch (left) {
+    case 7: b |= ((uint64_t)in[6]) << 48; /* fall through */
+    case 6: b |= ((uint64_t)in[5]) << 40; /* fall through */
+    case 5: b |= ((uint64_t)in[4]) << 32; /* fall through */
+    case 4: b |= ((uint64_t)in[3]) << 24; /* fall through */
+    case 3: b |= ((uint64_t)in[2]) << 16; /* fall through */
+    case 2: b |= ((uint64_t)in[1]) <<  8; /* fall through */
+    case 1: b |= ((uint64_t)in[0]); break;
+    case 0: break;
+    }
+    v3 ^= b;
+    SIPROUND;
+    SIPROUND;
+    v0 ^= b;
+    v2 ^= 0xff;
+    SIPROUND;
+    SIPROUND;
+    SIPROUND;
+    SIPROUND;
+    return v0 ^ v1 ^ v2 ^ v3;
+}
+
+static int
+tcp_iss_secret_init(void)
+{
+    int fd;
+    ssize_t n;
+    size_t off = 0;
+
+    fd = open("/dev/urandom", O_RDONLY);
+    if (fd == -1) {
+        errorf("open(/dev/urandom) failure");
+        return -1;
+    }
+    while (off < sizeof(iss_secret)) {
+        n = read(fd, iss_secret + off, sizeof(iss_secret) - off);
+        if (n == -1) {
+            if (errno == EINTR) {
+                continue;
+            }
+            close(fd);
+            errorf("read(/dev/urandom) failure");
+            return -1;
+        }
+        if (n == 0) {
+            close(fd);
+            errorf("read(/dev/urandom) unexpected EOF");
+            return -1;
+        }
+        off += (size_t)n;
+    }
+    close(fd);
+    return 0;
+}
+
+static int
+tcp_generate_iss(const struct ip_endpoint *local, const struct ip_endpoint *foreign, uint32_t *iss)
+{
+    struct timespec ts;
+    uint64_t ticks;
+    uint8_t tuple[12];
+
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == -1) {
+        errorf("clock_gettime(CLOCK_MONOTONIC) failure");
+        return -1;
+    }
+    ticks = ((uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)(ts.tv_nsec / 1000)) >> 2;
+    memcpy(tuple, &local->addr, 4);
+    memcpy(tuple + 4, &foreign->addr, 4);
+    memcpy(tuple + 8, &local->port, 2);
+    memcpy(tuple + 10, &foreign->port, 2);
+    *iss = (uint32_t)(ticks + tcp_siphash24(tuple, sizeof(tuple), iss_secret));
+    return 0;
+}
 
 static mutex_t mutex = MUTEX_INITIALIZER;
 static struct tcp_pcb pcbs[TCP_PCB_SIZE];
@@ -386,6 +513,7 @@ static void
 tcp_segment_arrives(struct tcp_segment_info *seg, uint8_t flags, uint8_t *data, size_t len, struct ip_endpoint *local, struct ip_endpoint *foreign)
 {
     struct tcp_pcb *pcb, *new_pcb;
+    uint32_t iss;
     int acceptable = 0;
 
     pcb = tcp_pcb_select(local, foreign);
@@ -421,6 +549,10 @@ tcp_segment_arrives(struct tcp_segment_info *seg, uint8_t flags, uint8_t *data, 
         if (TCP_FLG_ISSET(flags, TCP_FLG_SYN)) {
             /* ignore: security/compartment check */
             /* ignore: precedence check */
+            if (tcp_generate_iss(local, foreign, &iss) == -1) {
+                errorf("tcp_generate_iss() failure");
+                return;
+            }
             if (pcb->mode == TCP_PCB_MODE_SOCKET) {
                 new_pcb = tcp_pcb_alloc();
                 if (!new_pcb) {
@@ -436,7 +568,7 @@ tcp_segment_arrives(struct tcp_segment_info *seg, uint8_t flags, uint8_t *data, 
             pcb->rcv.wnd = sizeof(pcb->buf);
             pcb->rcv.nxt = seg->seq + 1;
             pcb->irs = seg->seq;
-            pcb->iss = random();
+            pcb->iss = iss;
             tcp_output(pcb, TCP_FLG_SYN | TCP_FLG_ACK, NULL, 0);
             pcb->snd.nxt = pcb->iss + 1;
             pcb->snd.una = pcb->iss;
@@ -872,6 +1004,10 @@ tcp_init(void)
 {
     struct timeval interval = {0,100000};
 
+    if (tcp_iss_secret_init() == -1) {
+        errorf("tcp_iss_secret_init() failure");
+        return -1;
+    }
     if (ip_protocol_register("TCP", IP_PROTOCOL_TCP, tcp_input) == -1) {
         errorf("ip_protocol_register() failure");
         return -1;
@@ -917,7 +1053,13 @@ tcp_open_rfc793(struct ip_endpoint *local, struct ip_endpoint *foreign, int acti
         pcb->local = *local;
         pcb->foreign = *foreign;
         pcb->rcv.wnd = sizeof(pcb->buf);
-        pcb->iss = random();
+        if (tcp_generate_iss(&pcb->local, &pcb->foreign, &pcb->iss) == -1) {
+            errorf("tcp_generate_iss() failure");
+            pcb->state = TCP_PCB_STATE_CLOSED;
+            tcp_pcb_release(pcb);
+            mutex_unlock(&mutex);
+            return -1;
+        }
         if (tcp_output(pcb, TCP_FLG_SYN, NULL, 0) == -1) {
             errorf("tcp_output() failure");
             pcb->state = TCP_PCB_STATE_CLOSED;
@@ -1059,7 +1201,13 @@ tcp_connect(int id, struct ip_endpoint *foreign)
     pcb->foreign.addr = foreign->addr;
     pcb->foreign.port = foreign->port;
     pcb->rcv.wnd = sizeof(pcb->buf);
-    pcb->iss = random();
+    if (tcp_generate_iss(&pcb->local, &pcb->foreign, &pcb->iss) == -1) {
+        errorf("tcp_generate_iss() failure");
+        pcb->state = TCP_PCB_STATE_CLOSED;
+        tcp_pcb_release(pcb);
+        mutex_unlock(&mutex);
+        return -1;
+    }
     if (tcp_output(pcb, TCP_FLG_SYN, NULL, 0) == -1) {
         errorf("tcp_output() failure");
         pcb->state = TCP_PCB_STATE_CLOSED;
