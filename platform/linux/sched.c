@@ -16,7 +16,18 @@ sched_ctx_init(struct sched_ctx *ctx)
 int
 sched_ctx_destroy(struct sched_ctx *ctx)
 {
-    return pthread_cond_destroy(&ctx->cond);
+    int err;
+
+    if (ctx->wc) {
+        errno = EBUSY;
+        return -1;
+    }
+    err = pthread_cond_destroy(&ctx->cond);
+    if (err != 0) {
+        errno = err;
+        return -1;
+    }
+    return 0;
 }
 
 int
