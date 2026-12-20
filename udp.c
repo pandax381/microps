@@ -98,7 +98,11 @@ udp_pcb_release(struct udp_pcb *pcb)
 
     pcb->state = UDP_PCB_STATE_CLOSING;
     if (sched_ctx_destroy(&pcb->ctx) == -1) {
-        sched_wakeup(&pcb->ctx);
+        if (errno == EBUSY) {
+            sched_wakeup(&pcb->ctx);
+        } else {
+            errorf("sched_ctx_destroy() failure: %s", strerror(errno));
+        }
         return;
     }
     pcb->state = UDP_PCB_STATE_FREE;
@@ -400,6 +404,9 @@ udp_recvfrom(int id, uint8_t *buf, size_t size, struct ip_endpoint *foreign)
     while (!(entry = queue_pop(&pcb->queue))) {
         if (sched_sleep(&pcb->ctx, &mutex, NULL) == -1) {
             debugf("interrupted");
+            if (pcb->state == UDP_PCB_STATE_CLOSING) {
+                udp_pcb_release(pcb);
+            }
             mutex_unlock(&mutex);
             errno = EINTR;
             return -1;

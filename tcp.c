@@ -187,7 +187,11 @@ tcp_pcb_release(struct tcp_pcb *pcb)
     char ep2[IP_ENDPOINT_STR_LEN];
 
     if (sched_ctx_destroy(&pcb->ctx) == -1) {
-        sched_wakeup(&pcb->ctx);
+        if (errno == EBUSY) {
+            sched_wakeup(&pcb->ctx);
+        } else {
+            errorf("sched_ctx_destroy() failure: %s", strerror(errno));
+        }
         return;
     }
     while ((entry = queue_pop(&pcb->queue)) != NULL) {
@@ -207,6 +211,12 @@ tcp_pcb_select(struct ip_endpoint *local, struct ip_endpoint *foreign)
     struct tcp_pcb *pcb, *listen_pcb = NULL;
 
     for (pcb = pcbs; pcb < tailof(pcbs); pcb++) {
+        if (pcb->state == TCP_PCB_STATE_FREE) {
+            continue;
+        }
+        if (foreign && pcb->state == TCP_PCB_STATE_CLOSED) {
+            continue;
+        }
         if ((pcb->local.addr == IP_ADDR_ANY || pcb->local.addr == local->addr) && pcb->local.port == local->port) {
             if (!foreign) {
                 return pcb;
@@ -1177,6 +1187,9 @@ tcp_accept(int id, struct ip_endpoint *foreign)
     while (!(new_pcb = queue_pop(&pcb->backlog))) {
         if (sched_sleep(&pcb->ctx, &mutex, NULL) == -1) {
             debugf("interrupted");
+            if (pcb->state == TCP_PCB_STATE_CLOSED) {
+                tcp_pcb_release(pcb);
+            }
             mutex_unlock(&mutex);
             errno = EINTR;
             return -1;
@@ -1246,12 +1259,20 @@ RETRY:
             if (!cap) {
                 if (sched_sleep(&pcb->ctx, &mutex, NULL) == -1) {
                     debugf("interrupted");
+                    if (pcb->state == TCP_PCB_STATE_CLOSED) {
+                        tcp_pcb_release(pcb);
+                    }
                     if (!sent) {
                         mutex_unlock(&mutex);
                         errno = EINTR;
                         return -1;
                     }
                     break;
+                }
+                if (pcb->state == TCP_PCB_STATE_CLOSED) {
+                    tcp_pcb_release(pcb);
+                    mutex_unlock(&mutex);
+                    return -1;
                 }
                 goto RETRY;
             }
@@ -1317,8 +1338,16 @@ RETRY:
         if (!remain) {
             if (sched_sleep(&pcb->ctx, &mutex, NULL) == -1) {
                 debugf("interrupted");
+                if (pcb->state == TCP_PCB_STATE_CLOSED) {
+                    tcp_pcb_release(pcb);
+                }
                 mutex_unlock(&mutex);
                 errno = EINTR;
+                return -1;
+            }
+            if (pcb->state == TCP_PCB_STATE_CLOSED) {
+                tcp_pcb_release(pcb);
+                mutex_unlock(&mutex);
                 return -1;
             }
             goto RETRY;
